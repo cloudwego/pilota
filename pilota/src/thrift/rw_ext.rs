@@ -64,7 +64,7 @@ macro_rules! assert_remaining {
     ($cond: expr_2021, $($arg:tt)+) => {
         #[cfg(not(feature = "unstable"))]
         if !$cond {
-            return Err(IOError::NoRemaining(format!($($arg)+)))?;
+            Err(IOError::NoRemaining(format!($($arg)+)))?;
         }
         #[cfg(feature = "unstable")]
         if !std::intrinsics::unlikely($cond) {
@@ -74,7 +74,7 @@ macro_rules! assert_remaining {
     ($cond: expr_2021) => {
         #[cfg(not(feature = "unstable"))]
         if !$cond {
-            return Err(IOError::NoRemaining(String::new()))?;
+            Err(IOError::NoRemaining(String::new()))?;
         }
         #[cfg(feature = "unstable")]
         if !std::intrinsics::unlikely($cond) {
@@ -269,6 +269,9 @@ impl WriteExt for BytesMut {
 
 pub trait ReadExt {
     fn read_to_bytes(&mut self, size: usize) -> Result<bytes::Bytes, IOError>;
+
+    /// Read a string without validating its UTF-8 encoding.
+    /// The input bytes must be valid UTF-8.
     fn read_to_string(&mut self, len: usize) -> Result<String, IOError>;
 
     fn read_to_slice(&mut self, dst: &mut [u8]) -> Result<(), IOError>;
@@ -345,7 +348,8 @@ where
         // FIXME: use maybe_uninit?
         let mut vec = vec![0; len];
         self.read_to_slice(vec.as_mut_slice())?;
-        unsafe { Ok(String::from_utf8_unchecked(vec)) }
+        // SAFETY: The caller is expected to provide valid UTF-8.
+        Ok(unsafe { String::from_utf8_unchecked(vec) })
     }
 
     #[inline]
