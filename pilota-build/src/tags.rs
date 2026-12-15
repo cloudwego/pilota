@@ -182,6 +182,21 @@ impl Annotation for SerdeAttribute {
     const KEY: &'static str = "pilota.serde_attribute";
 }
 
+/// IDL annotations carried as `(key, value)` pairs in IDL order, for custom
+/// plugins to interpret.
+///
+/// Only the keys configured with `Builder::pass_through_annotations` are
+/// kept and any annotations pilota does not recognise is dropped.
+#[derive(Clone, Debug, Default)]
+pub struct PassthroughAnnotations(pub Vec<(FastStr, FastStr)>);
+
+impl PassthroughAnnotations {
+    /// The first value of `key`, the way most tag readers resolve duplicates.
+    pub fn get(&self, key: &str) -> Option<&FastStr> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+}
+
 #[derive(Debug)]
 pub struct KeepUnknownFields(pub bool);
 

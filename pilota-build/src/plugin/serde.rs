@@ -8,6 +8,7 @@ pub struct SerdePlugin;
 #[derive(Clone, Copy)]
 pub struct ConfiguredSerdePlugin {
     preserve_idl_field_names: bool,
+    defer_to_plugin_renames: bool,
 }
 
 impl SerdePlugin {
@@ -24,8 +25,73 @@ impl SerdePlugin {
     pub const fn preserve_idl_field_names(self, enable: bool) -> ConfiguredSerdePlugin {
         ConfiguredSerdePlugin {
             preserve_idl_field_names: enable,
+            defer_to_plugin_renames: false,
         }
     }
+
+    /// Defer to `#[serde(rename = ...)]` attributes added by earlier
+    /// plugins, such as ones that derive serde attributes from custom IDL
+    /// annotations (see `Builder::pass_through_annotations`).
+    ///
+    /// With this option on, the `preserve_idl_field_names` fallback yields
+    /// to any rename already added instead of emitting a conflicting second
+    /// one. Disabled by default, so an unexpected rename fails the
+    /// generated-code build loudly rather than being silently resolved.
+    pub const fn defer_to_plugin_renames(self, enable: bool) -> ConfiguredSerdePlugin {
+        ConfiguredSerdePlugin {
+            preserve_idl_field_names: false,
+            defer_to_plugin_renames: enable,
+        }
+    }
+}
+
+impl ConfiguredSerdePlugin {
+    /// See [`SerdePlugin::preserve_idl_field_names`].
+    pub const fn preserve_idl_field_names(mut self, enable: bool) -> Self {
+        self.preserve_idl_field_names = enable;
+        self
+    }
+
+    /// See [`SerdePlugin::defer_to_plugin_renames`].
+    pub const fn defer_to_plugin_renames(mut self, enable: bool) -> Self {
+        self.defer_to_plugin_renames = enable;
+        self
+    }
+
+    /// Emits the rename that `preserve_idl_field_names` asks for, yielding
+    /// to an existing rename: any already-added one when deferring to plugin
+    /// renames, otherwise only the field's own `idl_attr`.
+    fn preserve_name(
+        &self,
+        cx: &crate::Context,
+        def_id: crate::DefId,
+        name: &str,
+        idl_attr: Option<&str>,
+    ) {
+        if self.defer_to_plugin_renames {
+            // The idl_attr is already among the adjust attrs here.
+            rename_unless_renamed(cx, def_id, name, None);
+        } else {
+            let renamed = idl_attr.map(serde_renames).unwrap_or((false, false));
+            emit_rename(cx, def_id, name, renamed);
+        }
+    }
+}
+
+/// The top-level metas of every `#[serde(...)]` attribute in `s`.
+fn serde_metas(s: &str) -> Vec<Meta> {
+    let Ok(attrs) = syn::Attribute::parse_outer.parse_str(s) else {
+        return Vec::new();
+    };
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("serde"))
+        .filter_map(|attr| {
+            attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .ok()
+        })
+        .flatten()
+        .collect()
 }
 
 /// Which directions the serde attributes in `s` already rename, as
@@ -34,17 +100,8 @@ impl SerdePlugin {
 /// `rename = "x"` renames both, while `rename(serialize = "x")` renames only
 /// one and leaves the other still spelled as the Rust ident.
 fn serde_renames(s: &str) -> (bool, bool) {
-    let Ok(attrs) = syn::Attribute::parse_outer.parse_str(s) else {
-        return (false, false);
-    };
-    let renames = attrs
-        .iter()
-        .filter(|attr| attr.path().is_ident("serde"))
-        .filter_map(|attr| {
-            attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .ok()
-        })
-        .flatten()
+    let renames = serde_metas(s)
+        .into_iter()
         .filter(|meta| meta.path().is_ident("rename"));
 
     let (mut ser, mut de) = (false, false);
@@ -65,17 +122,30 @@ fn serde_renames(s: &str) -> (bool, bool) {
     (ser, de)
 }
 
-/// Emits the `#[serde(rename = ..)]` that keeps `name`, the IDL spelling, for
-/// whichever directions `idl_attr` has not already renamed itself.
-fn preserve_idl_name(
+/// Emits the `#[serde(rename = ..)]` that keeps `name`, the wire spelling,
+/// for whichever directions are not already renamed.
+///
+/// A rename that is already there is the more specific one, so it wins:
+/// whether it was added to this def by an earlier plugin, or sits in
+/// `extra_attrs` — serde attributes that are known but not yet added, such
+/// as the field's `pilota.serde_attribute` value, which [`SerdePlugin`] adds
+/// after the custom plugins ran.
+pub fn rename_unless_renamed(
     cx: &crate::Context,
     def_id: crate::DefId,
     name: &str,
-    idl_attr: Option<&str>,
+    extra_attrs: Option<&str>,
 ) {
-    // A `rename` from the IDL is the more specific one, so it wins over the one
-    // we would derive from the name.
-    let attr = match idl_attr.map(serde_renames).unwrap_or((false, false)) {
+    let added = cx.with_adjust_mut(def_id, |adj| adj.attrs().join("\n"));
+    let (ser, de) = serde_renames(&added);
+    let (extra_ser, extra_de) = extra_attrs.map(serde_renames).unwrap_or((false, false));
+    emit_rename(cx, def_id, name, (ser | extra_ser, de | extra_de));
+}
+
+/// Emits the `#[serde(rename = ..)]` that keeps `name` for whichever of the
+/// `(serialize, deserialize)` directions is not yet renamed.
+fn emit_rename(cx: &crate::Context, def_id: crate::DefId, name: &str, renamed: (bool, bool)) {
+    let attr = match renamed {
         (true, true) => return,
         (false, false) => format!("#[serde(rename = {name:?})]"),
         (true, false) => format!("#[serde(rename(deserialize = {name:?}))]"),
@@ -172,7 +242,7 @@ impl Plugin for ConfiguredSerdePlugin {
         }
 
         if self.preserve_idl_field_names {
-            preserve_idl_name(cx, def_id, &f.name.raw_str(), idl_attr.as_deref());
+            self.preserve_name(cx, def_id, &f.name.raw_str(), idl_attr.as_deref());
         }
     }
 
@@ -192,7 +262,7 @@ impl Plugin for ConfiguredSerdePlugin {
         }
 
         if self.preserve_idl_field_names {
-            preserve_idl_name(cx, def_id, &variant.name.raw_str(), idl_attr.as_deref());
+            self.preserve_name(cx, def_id, &variant.name.raw_str(), idl_attr.as_deref());
         }
     }
 }
@@ -223,6 +293,16 @@ mod tests {
         assert_eq!(
             serde_renames(r#"#[serde(rename(deserialize = "b"))]"#),
             (false, true)
+        );
+    }
+
+    #[test]
+    fn detects_renames_across_multiple_attrs() {
+        assert_eq!(
+            serde_renames(
+                "#[serde(rename(serialize = \"a\"))]\n#[serde(rename(deserialize = \"b\"))]"
+            ),
+            (true, true)
         );
     }
 

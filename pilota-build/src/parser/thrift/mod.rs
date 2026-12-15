@@ -87,10 +87,15 @@ pub struct ThriftLower {
     include_dirs: Vec<PathBuf>,
     packages: FxHashMap<Path, Vec<Arc<PathBuf>>>,
     service_name_duplicates: FxHashSet<String>,
+    pass_through_annotations: Vec<FastStr>,
 }
 
 impl ThriftLower {
-    fn new(db: ThriftSourceDatabase, include_dirs: Vec<PathBuf>) -> Self {
+    fn new(
+        db: ThriftSourceDatabase,
+        include_dirs: Vec<PathBuf>,
+        pass_through_annotations: Vec<FastStr>,
+    ) -> Self {
         ThriftLower {
             cur_file: None,
             next_file_id: FileId::from_u32(0),
@@ -102,6 +107,7 @@ impl ThriftLower {
             include_dirs,
             packages: Default::default(),
             service_name_duplicates: Default::default(),
+            pass_through_annotations,
         }
     }
 
@@ -182,7 +188,10 @@ impl ThriftLower {
                 .collect(),
             item_exts: ext::ItemExts::Thrift,
         });
-        let mut service_item = self.mk_item(kind, Default::default());
+        let mut service_item = self.mk_item(
+            kind,
+            self.passthrough_only_tags(&service.annotations).into(),
+        );
         let mut result = vec![];
 
         let mut related_items = Vec::default();
@@ -205,7 +214,7 @@ impl ThriftLower {
                     } else {
                         self.lower_ident(&f.name)
                     },
-                    tags: Default::default(),
+                    tags: self.passthrough_only_tags(&f.annotations).into(),
                     discr: None,
                     fields: vec![self.lower_ty(&f.ty)],
                     item_exts: ext::ItemExts::Thrift,
@@ -623,6 +632,46 @@ impl ThriftLower {
             |annotation| with_tags!(annotation -> crate::tags::PilotaName | crate::tags::RustType | crate::tags::RustWrapperArc | crate::tags::SerdeAttribute),
         );
 
+        if let Some(kept) = self.kept_passthrough_annotations(annotations) {
+            tags.insert(kept);
+        }
+
+        tags
+    }
+
+    /// The configured passthrough annotations among `annotations`, if any.
+    fn kept_passthrough_annotations(
+        &self,
+        annotations: &Annotations,
+    ) -> Option<crate::tags::PassthroughAnnotations> {
+        if self.pass_through_annotations.is_empty() {
+            return None;
+        }
+        let kept: Vec<(FastStr, FastStr)> = annotations
+            .iter()
+            .filter(|annotation| {
+                self.pass_through_annotations
+                    .iter()
+                    .any(|key| key.as_str() == annotation.key.as_str())
+            })
+            .map(|annotation| {
+                (
+                    FastStr::new(annotation.key.as_str()),
+                    FastStr::new(&*annotation.value),
+                )
+            })
+            .collect();
+        (!kept.is_empty()).then(|| crate::tags::PassthroughAnnotations(kept))
+    }
+
+    /// Tags holding only the configured passthrough annotations of
+    /// `annotations` — for nodes whose other annotations are not lowered
+    /// into tags.
+    fn passthrough_only_tags(&self, annotations: &Annotations) -> Tags {
+        let mut tags = Tags::default();
+        if let Some(kept) = self.kept_passthrough_annotations(annotations) {
+            tags.insert(kept);
+        }
         tags
     }
 
@@ -844,6 +893,15 @@ pub struct ThriftParser {
     files: Vec<PathBuf>,
     db: ThriftSourceDatabase,
     include_dirs: Vec<PathBuf>,
+    pass_through_annotations: Vec<FastStr>,
+}
+
+impl ThriftParser {
+    /// Carry the values of these annotation keys through lowering, in
+    /// `tags::PassthroughAnnotations`, for plugins to interpret.
+    pub fn pass_through_annotations(&mut self, keys: impl IntoIterator<Item = FastStr>) {
+        self.pass_through_annotations.extend(keys);
+    }
 }
 
 impl super::Parser for ThriftParser {
@@ -857,7 +915,11 @@ impl super::Parser for ThriftParser {
 
     fn parse(self) -> super::ParseResult {
         let db = self.db.clone();
-        let mut lower = ThriftLower::new(self.db, self.include_dirs.clone());
+        let mut lower = ThriftLower::new(
+            self.db,
+            self.include_dirs.clone(),
+            self.pass_through_annotations.clone(),
+        );
         let mut input_files = Vec::default();
 
         self.files.iter().for_each(|f| {
