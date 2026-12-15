@@ -579,6 +579,115 @@ fn test_serde_preserve_idl_names_gen() {
     test_plugin_preserve_idl_names_thrift(file_path, out_path);
 }
 
+/// Annotation keys configured for passthrough reach plugins as
+/// `PassthroughAnnotations` — on fields, enum variants (including the ones
+/// lowered from `throws`), and service items — and a rename a plugin derives
+/// from one composes with `SerdePlugin`'s fallback through
+/// `rename_unless_renamed`.
+#[test]
+fn test_annotation_passthrough_gen() {
+    /// Interprets the passed-through `test.rename` annotation, the way an
+    /// application-side plugin would.
+    struct RenameFromAnnotation {
+        /// `(node, value)` pairs seen on service items, which have no serde
+        /// output in the snapshot to assert on.
+        seen: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl crate::Plugin for RenameFromAnnotation {
+        fn on_item(
+            &mut self,
+            cx: &crate::Context,
+            def_id: crate::DefId,
+            item: std::sync::Arc<crate::rir::Item>,
+        ) {
+            if let crate::rir::Item::Service(s) = &*item {
+                if let Some(name) = cx.node_tags(def_id).and_then(|tags| {
+                    tags.get::<crate::tags::PassthroughAnnotations>()
+                        .and_then(|anns| anns.get("test.rename").cloned())
+                }) {
+                    self.seen
+                        .lock()
+                        .unwrap()
+                        .push((s.name.raw_str().into(), name.to_string()));
+                }
+            }
+            crate::plugin::walk_item(self, cx, def_id, item)
+        }
+
+        fn on_field(
+            &mut self,
+            cx: &crate::Context,
+            def_id: crate::DefId,
+            f: std::sync::Arc<crate::rir::Field>,
+        ) {
+            let Some(name) = cx.tags(f.tags_id).and_then(|tags| {
+                tags.get::<crate::tags::PassthroughAnnotations>()
+                    .and_then(|anns| anns.get("test.rename").cloned())
+            }) else {
+                return;
+            };
+            // The explicit serde attribute is added by SerdePlugin, which
+            // runs after this plugin, so pass it along for the precedence
+            // check.
+            let idl_attr = cx
+                .tags(f.tags_id)
+                .and_then(|tags| tags.get::<crate::tags::SerdeAttribute>().cloned())
+                .map(|attribute| attribute.0.replace('\\', ""));
+            crate::plugin::rename_unless_renamed(cx, def_id, &name, idl_attr.as_deref());
+        }
+
+        fn on_variant(
+            &mut self,
+            cx: &crate::Context,
+            def_id: crate::DefId,
+            variant: std::sync::Arc<crate::rir::EnumVariant>,
+        ) {
+            let Some(name) = cx.node_tags(variant.did).and_then(|tags| {
+                tags.get::<crate::tags::PassthroughAnnotations>()
+                    .and_then(|anns| anns.get("test.rename").cloned())
+            }) else {
+                return;
+            };
+            crate::plugin::rename_unless_renamed(cx, def_id, &name, None);
+        }
+    }
+
+    let file_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("test_data")
+        .join("plugin_passthrough")
+        .join("passthrough.thrift");
+
+    let mut out_path = file_path.clone();
+    out_path.set_extension("rs");
+
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_in_plugin = seen.clone();
+
+    test_with_builder(file_path, out_path, |source, target| {
+        crate::Builder::thrift()
+            .ignore_unused(false)
+            .pass_through_annotations(["test.rename"])
+            .plugin(RenameFromAnnotation {
+                seen: seen_in_plugin,
+            })
+            .plugin(
+                SerdePlugin
+                    .preserve_idl_field_names(true)
+                    .defer_to_plugin_renames(true),
+            )
+            .compile_with_config(
+                vec![IdlService::from_path(source.to_path_buf())],
+                crate::Output::File(target.into()),
+            )
+    });
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [("KeptService".to_string(), "svc".to_string())]
+    );
+}
+
 #[test]
 fn test_serde_preserve_idl_names_pb_gen() {
     let file_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

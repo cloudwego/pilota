@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "pilota-build"
-version = "0.13.12"
+version = "0.13.13"
 dependencies = [
  "ahash",
  "anyhow",

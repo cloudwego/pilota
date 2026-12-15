@@ -175,6 +175,21 @@ where
     }
 }
 
+impl<MkB> Builder<MkB, ThriftParser> {
+    /// Carry the values of these annotation keys through Thrift lowering
+    /// as `(key, value)` pairs in [`tags::PassthroughAnnotations`]
+    /// instead of dropping them, so plugins can interpret
+    /// custom annotations not defined in pilota.
+    pub fn pass_through_annotations<K>(mut self, keys: impl IntoIterator<Item = K>) -> Self
+    where
+        K: Into<FastStr>,
+    {
+        self.parser
+            .pass_through_annotations(keys.into_iter().map(Into::into));
+        self
+    }
+}
+
 impl<MkB, P> Builder<MkB, P> {
     pub fn with_backend<B: MakeBackend>(self, mk_backend: B) -> Builder<B, P> {
         Builder {
