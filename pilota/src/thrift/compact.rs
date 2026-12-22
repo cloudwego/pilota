@@ -1017,6 +1017,12 @@ where
 
     #[inline]
     async fn read_struct_end(&mut self) -> Result<(), ThriftException> {
+        self.last_read_field_id = self.read_field_id_stack.pop().ok_or_else(|| {
+            new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                "StructEnd called without matching StructBegin",
+            )
+        })?;
         Ok(())
     }
 
@@ -1566,6 +1572,12 @@ impl TInputProtocol for TCompactInputProtocol<&mut Bytes> {
 
     #[inline]
     fn read_struct_end(&mut self) -> Result<(), ThriftException> {
+        self.last_read_field_id = self.read_field_id_stack.pop().ok_or_else(|| {
+            new_protocol_exception(
+                ProtocolExceptionKind::InvalidData,
+                "StructEnd called without matching StructBegin",
+            )
+        })?;
         Ok(())
     }
 
@@ -1767,11 +1779,11 @@ mod tests {
 
     use bytes::{Buf, BufMut, Bytes, BytesMut};
 
-    use super::{TCompactInputProtocol, TCompactOutputProtocol};
+    use super::{TAsyncCompactProtocol, TCompactInputProtocol, TCompactOutputProtocol};
     use crate::thrift::{
-        TFieldIdentifier, TInputProtocol, TLengthProtocol, TListIdentifier, TMapIdentifier,
-        TMessageIdentifier, TMessageType, TOutputProtocol, TSetIdentifier, TStructIdentifier,
-        TType, ThriftException,
+        TAsyncInputProtocol, TFieldIdentifier, TInputProtocol, TLengthProtocol, TListIdentifier,
+        TMapIdentifier, TMessageIdentifier, TMessageType, TOutputProtocol, TSetIdentifier,
+        TStructIdentifier, TType, ThriftException,
     };
 
     #[cfg(test)]
@@ -1794,6 +1806,104 @@ mod tests {
     }
     fn test_output_prot_bytesmut(trans: &mut BytesMut) -> TCompactOutputProtocol<&mut BytesMut> {
         TCompactOutputProtocol::new(trans, false)
+    }
+
+    fn nested_struct_bytes() -> Bytes {
+        let mut trans = BytesMut::new();
+        let mut output = test_output_prot_bytesmut(&mut trans);
+
+        output
+            .write_struct_begin(&TStructIdentifier::new("Outer"))
+            .unwrap();
+        output.write_field_begin(TType::I32, 1).unwrap();
+        output.write_i32(1).unwrap();
+        output.write_field_end().unwrap();
+
+        output.write_field_begin(TType::List, 5).unwrap();
+        output
+            .write_list_begin(TListIdentifier {
+                element_type: TType::Struct,
+                size: 1,
+            })
+            .unwrap();
+        output
+            .write_struct_begin(&TStructIdentifier::new("Inner"))
+            .unwrap();
+        output.write_field_begin(TType::I32, 1).unwrap();
+        output.write_i32(1).unwrap();
+        output.write_field_end().unwrap();
+        output.write_field_begin(TType::I32, 2).unwrap();
+        output.write_i32(2).unwrap();
+        output.write_field_end().unwrap();
+        output.write_field_stop().unwrap();
+        output.write_struct_end().unwrap();
+        output.write_list_end().unwrap();
+        output.write_field_end().unwrap();
+
+        output.write_field_begin(TType::I32, 6).unwrap();
+        output.write_i32(6).unwrap();
+        output.write_field_end().unwrap();
+        output.write_field_stop().unwrap();
+        output.write_struct_end().unwrap();
+
+        trans.freeze()
+    }
+
+    #[test]
+    fn read_struct_end_restores_outer_field_id() {
+        let mut trans = nested_struct_bytes();
+        let mut input = test_input_prot_bytes(&mut trans);
+
+        input.read_struct_begin().unwrap();
+        assert_eq!(input.read_field_begin().unwrap().id, Some(1));
+        assert_eq!(input.read_i32().unwrap(), 1);
+        input.read_field_end().unwrap();
+        assert_eq!(input.read_field_begin().unwrap().id, Some(5));
+        input.read_list_begin().unwrap();
+        input.read_struct_begin().unwrap();
+        assert_eq!(input.read_field_begin().unwrap().id, Some(1));
+        input.read_i32().unwrap();
+        input.read_field_end().unwrap();
+        assert_eq!(input.read_field_begin().unwrap().id, Some(2));
+        input.read_i32().unwrap();
+        input.read_field_end().unwrap();
+        assert_eq!(input.read_field_begin().unwrap().field_type, TType::Stop);
+        input.read_struct_end().unwrap();
+        input.read_list_end().unwrap();
+        input.read_field_end().unwrap();
+
+        assert_eq!(input.read_field_begin().unwrap().id, Some(6));
+        assert_eq!(input.read_i32().unwrap(), 6);
+    }
+
+    #[tokio::test]
+    async fn async_read_struct_end_restores_outer_field_id() {
+        let trans = nested_struct_bytes();
+        let mut input = TAsyncCompactProtocol::new(&trans[..]);
+
+        input.read_struct_begin().await.unwrap();
+        assert_eq!(input.read_field_begin().await.unwrap().id, Some(1));
+        assert_eq!(input.read_i32().await.unwrap(), 1);
+        input.read_field_end().await.unwrap();
+        assert_eq!(input.read_field_begin().await.unwrap().id, Some(5));
+        input.read_list_begin().await.unwrap();
+        input.read_struct_begin().await.unwrap();
+        assert_eq!(input.read_field_begin().await.unwrap().id, Some(1));
+        input.read_i32().await.unwrap();
+        input.read_field_end().await.unwrap();
+        assert_eq!(input.read_field_begin().await.unwrap().id, Some(2));
+        input.read_i32().await.unwrap();
+        input.read_field_end().await.unwrap();
+        assert_eq!(
+            input.read_field_begin().await.unwrap().field_type,
+            TType::Stop
+        );
+        input.read_struct_end().await.unwrap();
+        input.read_list_end().await.unwrap();
+        input.read_field_end().await.unwrap();
+
+        assert_eq!(input.read_field_begin().await.unwrap().id, Some(6));
+        assert_eq!(input.read_i32().await.unwrap(), 6);
     }
 
     #[test]
