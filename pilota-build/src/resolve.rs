@@ -424,6 +424,7 @@ impl Resolver {
                     idx
                 })
                 .collect(),
+            exts.1.clone(),
         )
     }
 
