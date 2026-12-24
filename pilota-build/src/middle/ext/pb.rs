@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use protobuf::{UnknownFields, UnknownValueRef};
+
 use crate::{ir, parser::protobuf::WellKnownFileName, rir::Path, symbol::Ident, ty::Ty};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -90,12 +92,55 @@ impl From<ir::ext::pb::FieldType> for FieldType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct UsedOptions(pub Vec<ExtendeeIndex>);
+/// The options used by a file or an item
+/// - the index of each used option, once per value, so a repeated option can
+///   appear several times
+/// - the unknown fields that hold the values of the used options
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UsedOptions(pub Vec<ExtendeeIndex>, pub(crate) UnknownFields);
 
 impl UsedOptions {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Returns the value of an option, or the last one if it has several.
+    ///
+    /// If the option is a message whose fields are set one by one, this is only
+    /// the last part of the message, see [`get_all`](Self::get_all).
+    ///
+    /// The value can be decoded with the extractors in `pilota::pb::extension`:
+    ///
+    /// ```
+    /// use pilota::pb::extension::{OptionValueExtractor, UInt32OptionValueExtractor};
+    /// use pilota_build::middle::ext::pb::{ExtendeeIndex, ExtendeeKind, UsedOptions};
+    ///
+    /// fn service_id(options: &UsedOptions) -> Option<u32> {
+    ///     let index = ExtendeeIndex {
+    ///         extendee_kind: ExtendeeKind::Service,
+    ///         tag_id: 10001,
+    ///     };
+    ///     UInt32OptionValueExtractor::get_from_unknown(options.get(&index)?).ok()
+    /// }
+    ///
+    /// assert_eq!(service_id(&UsedOptions::default()), None);
+    /// ```
+    pub fn get(&self, index: &ExtendeeIndex) -> Option<UnknownValueRef<'_>> {
+        self.get_all(index).pop()
+    }
+
+    /// Returns all the values of an option. There are several if the option is
+    /// repeated, or if it is a message whose fields are set one by one, in
+    /// which case each value holds a part of the message.
+    pub fn get_all(&self, index: &ExtendeeIndex) -> Vec<UnknownValueRef<'_>> {
+        if !self.0.contains(index) {
+            return Vec::new();
+        }
+        self.1
+            .iter()
+            .filter(|(tag_id, _)| *tag_id == index.tag_id)
+            .map(|(_, value)| value)
+            .collect()
     }
 }
 

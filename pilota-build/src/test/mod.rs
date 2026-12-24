@@ -825,6 +825,131 @@ fn test_pb_options() {
     });
 }
 
+/// The values of the custom options can be read during codegen.
+#[test]
+fn test_pb_option_values() {
+    use pilota::pb::{
+        UnknownValueRef,
+        extension::{OptionValueExtractor, StrOptionValueExtractor, UInt32OptionValueExtractor},
+    };
+
+    use crate::middle::ext::pb::{ExtendeeIndex, ExtendeeKind};
+
+    const IDL: &str = r#"
+syntax = "proto3";
+package option_values;
+
+import "google/protobuf/descriptor.proto";
+
+message Route {
+  string path = 1;
+  int32 version = 2;
+}
+
+extend google.protobuf.ServiceOptions {
+  optional uint32 service_option_id = 10001;
+  repeated string labels = 10002;
+  optional Route route = 10003;
+}
+
+extend google.protobuf.MethodOptions {
+  optional uint32 method_option_id = 10001;
+}
+
+message RegisterRequest {}
+message RegisterResponse {}
+
+service UserRegisterDB {
+  option (service_option_id) = 0x10016f;
+  option (labels) = "first";
+  option (labels) = "second";
+  option (route).path = "/r";
+  option (route).version = 2;
+
+  rpc Register(RegisterRequest) returns (RegisterResponse) {
+    option (method_option_id) = 0x1;
+  }
+  rpc Unregister(RegisterRequest) returns (RegisterResponse);
+}
+"#;
+
+    struct CheckOptionValues {
+        checked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::Plugin for CheckOptionValues {
+        fn on_item(
+            &mut self,
+            cx: &crate::Context,
+            def_id: crate::DefId,
+            item: std::sync::Arc<crate::rir::Item>,
+        ) {
+            if let crate::rir::Item::Service(s) = &*item {
+                let index = |extendee_kind, tag_id| ExtendeeIndex {
+                    extendee_kind,
+                    tag_id,
+                };
+                let uint32 = |v| UInt32OptionValueExtractor::get_from_unknown(v).unwrap();
+                let string = |v| StrOptionValueExtractor::get_from_unknown(v).unwrap();
+
+                let options = &s.item_exts.unwrap_as_pb().used_options;
+                let id = index(ExtendeeKind::Service, 10001);
+                assert_eq!(options.get(&id).map(uint32), Some(0x10016f));
+
+                let labels = index(ExtendeeKind::Service, 10002);
+                assert_eq!(options.get(&labels).map(string), Some("second".into()));
+                let labels: Vec<_> = options.get_all(&labels).into_iter().map(string).collect();
+                assert_eq!(labels, ["first", "second"]);
+
+                // each value holds the field that was set
+                assert_eq!(
+                    options.get_all(&index(ExtendeeKind::Service, 10003)),
+                    [
+                        UnknownValueRef::LengthDelimited(b"\x0a\x02/r"),
+                        UnknownValueRef::LengthDelimited(b"\x10\x02"),
+                    ]
+                );
+
+                // neither an unused option, nor one of another kind with the
+                // same tag id
+                assert!(options.get(&index(ExtendeeKind::Service, 10004)).is_none());
+                assert!(options.get(&index(ExtendeeKind::Method, 10001)).is_none());
+
+                let id = index(ExtendeeKind::Method, 10001);
+                let ids: Vec<_> = s
+                    .methods
+                    .iter()
+                    .map(|m| {
+                        let options = &m.item_exts.unwrap_as_pb().used_options;
+                        options.get(&id).map(uint32)
+                    })
+                    .collect();
+                assert_eq!(ids, [Some(0x1), None]);
+
+                self.checked
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            crate::plugin::walk_item(self, cx, def_id, item)
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let idl_path = dir.path().join("option_values.proto");
+    fs::write(&idl_path, IDL).unwrap();
+
+    let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::Builder::pb()
+        .include_dirs(vec![dir.path().to_path_buf()])
+        .plugin(CheckOptionValues {
+            checked: checked.clone(),
+        })
+        .compile_with_config(
+            vec![IdlService::from_path(idl_path)],
+            crate::Output::File(dir.path().join("option_values.rs")),
+        );
+    assert!(checked.load(std::sync::atomic::Ordering::Relaxed));
+}
+
 #[test]
 fn test_pb_no_service() {
     let file_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

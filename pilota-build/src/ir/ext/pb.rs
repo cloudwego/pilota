@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use protobuf::UnknownFields;
+
 use crate::{
     ir::{Path, Ty},
     parser::protobuf::WellKnownFileName,
@@ -75,8 +77,12 @@ pub enum ExtendeeKind {
     Oneof,
 }
 
+/// The options used by a file or an item
+/// - the index of each used option, once per value, so a repeated option can
+///   appear several times
+/// - the unknown fields that hold the values of the used options
 #[derive(Clone, Debug)]
-pub struct UsedOptions(pub Vec<ExtendeeIndex>);
+pub struct UsedOptions(pub Vec<ExtendeeIndex>, pub UnknownFields);
 
 impl UsedOptions {
     pub fn is_empty(&self) -> bool {
@@ -85,7 +91,7 @@ impl UsedOptions {
 
     pub fn from_pb_unknown_fields(
         extendee_kind: ExtendeeKind,
-        unknown_fields: &protobuf::UnknownFields,
+        unknown_fields: &UnknownFields,
     ) -> Self {
         Self(
             unknown_fields
@@ -95,6 +101,7 @@ impl UsedOptions {
                     tag_id: k,
                 })
                 .collect::<Vec<_>>(),
+            unknown_fields.clone(),
         )
     }
 }
